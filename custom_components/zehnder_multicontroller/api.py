@@ -8,8 +8,13 @@ from typing import cast
 
 from aiohttp import ClientError
 from rainmaker_http.client import RainmakerClient
+from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
+
+# Safety net against a cloud response that keeps returning a next_id:
+# 100 pages of 10 nodes is far beyond any real installation.
+MAX_NODE_PAGES = 100
 
 
 class RainmakerError(Exception):
@@ -104,10 +109,7 @@ class RainmakerAPI:
                 _LOGGER.debug(
                     "Fetching nodes from Rainmaker API (attempt %d)...", attempt
                 )
-                data = cast(
-                    dict[str, Any],
-                    await self._client.async_get_nodes(node_details=True),
-                )
+                data = await self._async_get_all_node_pages()
                 _LOGGER.debug("Successfully fetched nodes data")
                 break
             except Exception as err:  # pragma: no cover - network resilience
@@ -134,6 +136,77 @@ class RainmakerAPI:
 
         _LOGGER.debug("Found %d node(s) in response", len(data.get("node_details", [])))
         return data
+
+    async def _async_get_all_node_pages(self) -> dict[str, Any]:
+        """Fetch every page of GET user/nodes and merge their node_details.
+
+        The RainMaker API returns at most 10 nodes per page and includes a
+        ``next_id`` when more are available; the next page is requested with
+        ``start_id=<next_id>``. rainmaker-http 0.0.3 only fetches the first
+        page, so the following ones are requested here.
+        """
+        assert self._client is not None
+        data = cast(
+            dict[str, Any], await self._client.async_get_nodes(node_details=True)
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("node_details"), list):
+            return data
+
+        node_details: list[Any] = list(data["node_details"])
+        seen_ids: set[str] = set()
+        next_id = data.get("next_id")
+        pages = 1
+        while next_id:
+            if next_id in seen_ids or pages >= MAX_NODE_PAGES:
+                _LOGGER.warning(
+                    "Stopping node pagination after %d page(s) (next_id=%s)",
+                    pages,
+                    next_id,
+                )
+                break
+            seen_ids.add(next_id)
+            page = await self._async_get_nodes_page(next_id)
+            pages += 1
+            page_details = page.get("node_details")
+            if not isinstance(page_details, list):
+                raise RainmakerError(f"Wrong data format for nodes page: {page}")
+            node_details.extend(page_details)
+            next_id = page.get("next_id")
+
+        if pages > 1:
+            _LOGGER.debug(
+                "Fetched %d node(s) across %d page(s)", len(node_details), pages
+            )
+        merged = {k: v for k, v in data.items() if k != "next_id"}
+        merged["node_details"] = node_details
+        if isinstance(merged.get("nodes"), list):
+            merged["nodes"] = [
+                nd.get("id") for nd in node_details if isinstance(nd, dict)
+            ]
+        return merged
+
+    async def _async_get_nodes_page(self, start_id: str) -> dict[str, Any]:
+        """Fetch one following page of GET user/nodes starting at start_id.
+
+        rainmaker-http 0.0.3 has no start_id argument, so this reuses the
+        logged-in client's session, auth headers and base URL to send the
+        same request it does, plus start_id.
+        """
+        client = self._client
+        assert client is not None
+        session = getattr(client, "_session", None)
+        if session is None:
+            raise RainmakerConnectionError("Rainmaker client has no open session")
+        url = URL(getattr(client, "_base_url", self.host)) / "user/nodes"
+        resp = await session.get(
+            str(url),
+            headers=getattr(client, "_headers", None),
+            params={"node_details": "true", "start_id": str(start_id)},
+            timeout=getattr(client, "_timeout", 10),
+        )
+        if hasattr(resp, "raise_for_status"):
+            resp.raise_for_status()
+        return cast(dict[str, Any], await resp.json())
 
     async def async_set_param(self, node_id: str, param: str, value: Any) -> None:
         try:
