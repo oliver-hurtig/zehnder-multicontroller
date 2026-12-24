@@ -3,3 +3,7 @@
 # backtrack through versions for hours.
 pytest-homeassistant-custom-component==0.13.375
 rainmaker_http
+# habluetooth 10 removed habluetooth.util.recover_adapter, which the
+# mock_bluetooth_adapters fixture in pytest-homeassistant-custom-component
+# 0.13.375 still patches. Drop this pin once that plugin supports 10.x.
+habluetooth<10
